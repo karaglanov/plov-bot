@@ -1,10 +1,8 @@
 // Отдаёт картинку поста по подписанной ссылке (токен бота наружу не уходит).
 import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { TOKEN, signFile, tg } from "../lib/tg";
-import { BOT_OFF } from "../lib/off";
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  if (BOT_OFF) return res.status(200).json({ ok: true, off: true });
   const f = String(req.query.f || "");
   if (!f || String(req.query.s || "") !== signFile(f)) return res.status(403).send("no");
   try {

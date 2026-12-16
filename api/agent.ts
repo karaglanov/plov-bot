@@ -3,7 +3,6 @@ import type { VercelRequest, VercelResponse } from "@vercel/node";
 import { timingSafeEqual } from "node:crypto";
 import { completeJob, exportData, listJobs, reportError } from "../lib/flow";
 import { getConfig } from "../lib/store";
-import { BOT_OFF } from "../lib/off";
 
 function authorized(req: VercelRequest): boolean {
   const key = process.env.AGENT_KEY || "";
@@ -13,7 +12,6 @@ function authorized(req: VercelRequest): boolean {
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
-  if (BOT_OFF) return res.status(200).json({ ok: true, off: true });
   if (!authorized(req)) return res.status(401).json({ ok: false, error: "unauthorized" });
   try {
     if (req.method === "GET") {
