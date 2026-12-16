@@ -3,7 +3,7 @@ import {
   Comment, Config, Draft, Idea, LogLine, Post,
   del, getConfig, getDraft, getJSON, hall, hdel, hget, hset, list, once, patchConfig, push, saveDraft, setJSON,
 } from "./store";
-import { CHANNEL, TgError, esc, imageUrl, sendHtml, stripTags, tg, userName } from "./tg";
+import { CHANNEL, TgError, esc, imageUrl, sendHtml, stripTags, tg, uploadPhoto, userName } from "./tg";
 import { WriterOutput, hasApi, revisePost, writePost } from "./claude";
 
 // ---------------------------------------------------------------- время и расписание
@@ -204,6 +204,7 @@ async function createDraft(cfg: Config, out: WriterOutput, slot: string, auto?: 
     revisions: [],
   };
   for (const id of d.ideaIds) await hset("idea_used", id, d.id);
+  await autoImage(cfg, d);
   if (auto) {
     if (auto.publishAt && auto.publishAt > Date.now() / 1000 + 60) {
       d.status = "approved";
@@ -227,6 +228,28 @@ async function createDraft(cfg: Config, out: WriterOutput, slot: string, auto?: 
   }
   await sendDraftMessages(cfg, d);
   return d;
+}
+
+// Картинка к посту генерируется бесплатно (Pollinations, без ключа). AUTO_IMAGE=0 выключает.
+const AUTO_IMAGE = process.env.AUTO_IMAGE !== "0";
+
+/** Генерирует картинку по промпту и кладёт её в личку владельцу, чтобы получить file_id. Не вышло: пост идёт без картинки. */
+async function autoImage(cfg: Config, d: Draft): Promise<void> {
+  if (!AUTO_IMAGE || d.photo || !d.imagePrompt || !cfg.adminChat) return;
+  try {
+    const prompt = (d.imagePrompt + ", no text, no letters").slice(0, 1500);
+    const url = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=1280&height=720&nologo=true&seed=${Math.floor(Math.random() * 1e6)}`;
+    const r = await fetch(url, { signal: AbortSignal.timeout(100_000) });
+    const type = r.headers.get("content-type") || "";
+    if (!r.ok || !type.startsWith("image/")) throw new Error(`генератор ответил ${r.status}`);
+    const bytes = await r.arrayBuffer();
+    const m = await uploadPhoto(cfg.adminChat, bytes, `🖼 Картинка к посту «${d.topic}». Чтобы заменить, пришлите свою ответом на черновик.`);
+    d.photo = m.photo[m.photo.length - 1].file_id;
+    await saveDraft(d);
+  } catch (e) {
+    console.error("auto image failed", e);
+    await say(cfg, `🖼 Картинку сгенерировать не получилось (${esc(e instanceof Error ? e.message : String(e)).slice(0, 120)}), пост пойдёт без неё.`).catch(() => {});
+  }
 }
 
 function whenText(at: number): string {

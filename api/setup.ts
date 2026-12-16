@@ -85,6 +85,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
+  // 4б. Генератор картинок
+  if (process.env.AUTO_IMAGE !== "0") {
+    try {
+      const r = await fetch("https://image.pollinations.ai/prompt/plov?width=64&height=64&nologo=true", { signal: AbortSignal.timeout(60_000) });
+      const ok = r.ok && (r.headers.get("content-type") || "").startsWith("image/");
+      rows.push(ok ? { ok: true, title: "Генератор картинок работает" } : { ok: false, title: "Генератор картинок", hint: `Ответил ${r.status}. Посты пойдут без картинки.` });
+    } catch (e: any) {
+      rows.push({ ok: false, title: "Генератор картинок", hint: `Недоступен (${esc(String(e?.message || e))}). Посты пойдут без картинки.` });
+    }
+  }
+
   // 5. Группа админов
   if (dbOk) {
     const cfg = await getConfig();

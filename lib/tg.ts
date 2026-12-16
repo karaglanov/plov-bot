@@ -65,3 +65,15 @@ export function userName(u: any): string {
   if (!u) return "Аноним";
   return [u.first_name, u.last_name].filter(Boolean).join(" ") || u.title || u.username || "Аноним";
 }
+
+/** Загружает картинку (байты) в чат как фото. */
+export async function uploadPhoto(chat: number | string, bytes: ArrayBuffer, caption?: string): Promise<any> {
+  const form = new FormData();
+  form.append("chat_id", String(chat));
+  if (caption) form.append("caption", caption);
+  form.append("photo", new Blob([bytes], { type: "image/jpeg" }), "image.jpg");
+  const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendPhoto`, { method: "POST", body: form });
+  const j: any = await r.json().catch(() => ({ ok: false, error_code: r.status, description: "bad response" }));
+  if (!j.ok) throw new TgError("sendPhoto", j.error_code, j.description || "");
+  return j.result;
+}
