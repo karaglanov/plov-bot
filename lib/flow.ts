@@ -13,6 +13,8 @@ const POST_DAYS = (process.env.POST_DAYS || "1,3,5").split(",").map((s) => Numbe
 const POST_TIME = process.env.POST_TIME_LABEL || "10:00";
 const DIGEST_DAY = Number(process.env.DIGEST_DAY ?? 0);
 const LONG_MODE = process.env.LONG_POST_MODE || "preview"; // preview | split
+// Черновики по расписанию выключены: бот пишет пост, только когда владелец попросит. AUTO_DRAFTS=1 включает их обратно.
+const AUTO_DRAFTS = process.env.AUTO_DRAFTS === "1";
 const DAYS = ["воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"];
 const DAYS_SHORT = ["вс", "пн", "вт", "ср", "чт", "пт", "сб"];
 
@@ -51,8 +53,14 @@ function scheduleText(): string {
 
 // ---------------------------------------------------------------- права
 
+// Бот слушает только владельца.
 function isBoss(cfg: Config, userId?: number): boolean {
-  return !!userId && (userId === cfg.ownerId || (cfg.approvers || []).includes(userId));
+  return !!userId && userId === cfg.ownerId;
+}
+
+/** Куда публиковать: канал, который бот сам увидел, когда его сделали админом, иначе адрес из настроек. */
+export function channelTarget(cfg: Config): number | string {
+  return cfg.channelId || CHANNEL;
 }
 
 async function say(cfg: Config, html: string, extra: Record<string, unknown> = {}): Promise<any> {
@@ -312,13 +320,14 @@ async function sendPost(cfg: Config, d: Draft, chat: number | string, extra: Rec
 }
 
 export async function publishDraft(cfg: Config, d: Draft): Promise<void> {
-  const m = await sendPost(cfg, d, CHANNEL);
+  const target = channelTarget(cfg);
+  const m = await sendPost(cfg, d, target);
   d.status = "published";
   d.publishedId = m.message_id;
   await saveDraft(d);
   await push("posts", { id: m.message_id, date: Math.floor(Date.now() / 1000), text: stripTags(d.html) } satisfies Post, 80);
   await dropKeyboard(cfg, d.controlMsg);
-  const link = typeof CHANNEL === "string" ? `https://t.me/${CHANNEL.slice(1)}/${m.message_id}` : "";
+  const link = typeof CHANNEL === "string" && (target === CHANNEL || m.chat?.username) ? `https://t.me/${m.chat?.username || CHANNEL.slice(1)}/${m.message_id}` : "";
   await say(cfg, `🚀 Опубликовано: ${esc(d.topic)}${link ? `\n${link}` : ""}`, {
     reply_parameters: d.controlMsg ? { message_id: d.controlMsg, allow_sending_without_reply: true } : undefined,
   });
@@ -433,7 +442,7 @@ async function statusText(cfg: Config): Promise<string> {
   let channel = "не проверен";
   try {
     const me = cfg.botId || (await tg("getMe")).id;
-    const member = await tg("getChatMember", { chat_id: CHANNEL, user_id: me });
+    const member = await tg("getChatMember", { chat_id: channelTarget(cfg), user_id: me });
     channel = member.status === "administrator" && member.can_post_messages !== false ? "могу публиковать ✅" : "я не админ канала ❌ (добавьте меня админом с правом публиковать)";
   } catch {
     channel = "нет доступа ❌ (добавьте меня админом канала с правом публиковать)";
@@ -444,11 +453,11 @@ async function statusText(cfg: Config): Promise<string> {
     `Черновики присылаю: ${cfg.draftsThread ? `в тему «${esc(topics[String(cfg.draftsThread)] || "эта тема")}»` : "в этот чат"}`,
     `Идеи читаю из тем: ${ideaNames.length ? esc(ideaNames.join(", ")) : "пока не знаю. Напишите /ideas_here в теме с идеями"}`,
     `Неиспользованных идей: ${unused}`,
-    `Канал ${esc(String(CHANNEL))}: ${channel}`,
+    `Канал ${esc(cfg.channelTitle ? "«" + cfg.channelTitle + "»" : String(CHANNEL))}: ${channel}`,
     `Группа с комментариями: ${cfg.discussionChat ? "вижу ✅" : "пока не вижу (добавьте меня в группу канала, появится после первого поста)"}`,
-    `Расписание постов: ${scheduleText()}. Черновик приходит накануне вечером.`,
+    AUTO_DRAFTS ? `Расписание постов: ${scheduleText()}. Черновик приходит накануне вечером.` : "Сам черновики не присылаю: пишу пост, только когда попросите.",
     "",
-    "Команды: /post [тема] — написать пост сейчас · /ideas — идеи в запасе · /digest — сводка · /status — это сообщение",
+    "Напишите «сделай пост» или «сделай пост про …» (или /post тема). /ideas — идеи в запасе · /digest — сводка · /status — это сообщение",
   ].join("\n");
 }
 
@@ -526,13 +535,17 @@ export async function handleMessage(msg: any): Promise<void> {
   const c = command(text, cfg.botUsername);
 
   if (msg.chat.type === "private") {
-    if (c) {
-      await sendHtml(
-        msg.chat.id,
-        "Привет! Я работаю в группе админов. Добавьте меня туда админом, потом напишите <code>/start</code> в теме, куда присылать черновики постов.",
-      );
+    // В личке бот слушает только владельца, остальным молчит.
+    if (!cfg.ownerId || msg.from?.id !== cfg.ownerId) return;
+    if (cfg.adminChat !== msg.chat.id) {
+      // Переезжаем в личку владельца: черновики, кнопки и публикация теперь здесь, а из группы молча собираем идеи.
+      const group = cfg.adminChat && cfg.adminChat < 0 ? cfg.adminChat : cfg.ideasChat;
+      cfg = await patchConfig({ adminChat: msg.chat.id, draftsThread: undefined, ideasChat: group });
+      await say(cfg, "Готово ✅ Теперь работаю с вами здесь, в личке. Напишите «сделай пост» или «сделай пост про …», я пришлю черновик с кнопками, а после 🚀 или ✅ опубликую его в канал.");
+      if (c?.cmd === "start" || c?.cmd === "setup" || /^(привет|hi|hello)(?=$|[\s,!.])/i.test(text.trim())) return;
+    } else if (c?.cmd === "start" || c?.cmd === "setup") {
+      return void (await say(cfg, await statusText(cfg)));
     }
-    return;
   }
 
   // --- группа с комментариями канала
@@ -555,7 +568,8 @@ export async function handleMessage(msg: any): Promise<void> {
 
   // --- настройка
   if (c && (c.cmd === "start" || c.cmd === "setup")) return setup(msg, cfg);
-  if (!cfg.adminChat || msg.chat.id !== cfg.adminChat) return;
+  const inIdeasGroup = !!cfg.ideasChat && msg.chat.id === cfg.ideasChat && msg.chat.id !== cfg.adminChat;
+  if (!cfg.adminChat || (msg.chat.id !== cfg.adminChat && !inIdeasGroup)) return;
 
   // --- запоминаем названия тем группы
   const thread: number | undefined = msg.is_topic_message ? msg.message_thread_id : undefined;
@@ -578,7 +592,7 @@ export async function handleMessage(msg: any): Promise<void> {
 
   // --- команды
   if (c) {
-    if (!boss) return;
+    if (!boss || inIdeasGroup) return;
     try {
       if (c.cmd === "post") {
         await say(cfg, (c.arg ? `✍️ Будет пост на тему «${esc(c.arg)}». ` : "✍️ Будет новый пост. ") + eta());
@@ -597,10 +611,6 @@ export async function handleMessage(msg: any): Promise<void> {
       } else if (c.cmd === "drafts_here") {
         cfg = await patchConfig({ draftsThread: thread });
         await say(cfg, "📝 Запомнил: черновики присылаю сюда.");
-      } else if (c.cmd === "approver" && msg.from?.id === cfg.ownerId && msg.reply_to_message?.from && !msg.reply_to_message.forum_topic_created) {
-        const u = msg.reply_to_message.from;
-        if (!u.is_bot && !(cfg.approvers || []).includes(u.id)) cfg = await patchConfig({ approvers: [...(cfg.approvers || []), u.id] });
-        await sendHtml(cfg.adminChat!, `✅ ${esc(userName(u))} теперь тоже может одобрять и править посты.`, { message_thread_id: thread });
       }
     } catch (e) {
       await reportError(cfg, e);
@@ -610,7 +620,7 @@ export async function handleMessage(msg: any): Promise<void> {
 
   // --- ответ на черновик: картинка или правка
   const replyId = msg.reply_to_message && !msg.reply_to_message.forum_topic_created ? msg.reply_to_message.message_id : undefined;
-  if (replyId) {
+  if (replyId && !inIdeasGroup) {
     const draftId = await hget<string>("msg2draft", replyId);
     const d = draftId ? await getDraft(String(draftId)) : null;
     if (d) {
@@ -623,6 +633,24 @@ export async function handleMessage(msg: any): Promise<void> {
       }
       return;
     }
+  }
+
+  // --- личка владельца: просьба написать пост
+  if (msg.chat.type === "private") {
+    if (!boss || !text.trim()) return;
+    const req = /^(?:(?:сделай|напиши|подготовь|создай|давай|нужен|хочу)\s+)?(?:мне\s+|новый\s+|ещё\s+|еще\s+)*(?:пост|черновик)[а-я]*(?=$|[\s,:.!-])[\s,:.!-]*(?:(?:про|о|об|на тему)\s+)?([\s\S]*)$/i.exec(text.trim());
+    if (!req) {
+      await say(cfg, "Чтобы получить пост, напишите «сделай пост» или «сделай пост про …». Чтобы поправить черновик, ответьте на него.");
+      return;
+    }
+    const topicReq = req[1].trim();
+    try {
+      await say(cfg, (topicReq ? `✍️ Будет пост на тему «${esc(topicReq)}». ` : "✍️ Будет новый пост. ") + eta());
+      await makeDraft({ forcedTopic: topicReq || undefined });
+    } catch (e) {
+      await reportError(cfg, e);
+    }
+    return;
   }
 
   // --- журнал чата и идеи
@@ -650,6 +678,22 @@ export async function handleChannelPost(post: any): Promise<void> {
   if (text) await push("posts", { id: post.message_id, date: post.date, text } satisfies Post, 80);
 }
 
+/** Бота сделали админом канала (или сняли): запоминаем канал, чтобы публиковать именно туда. */
+export async function handleMyChatMember(u: any): Promise<void> {
+  const ch = u.chat;
+  if (ch?.type !== "channel") return;
+  const cfg = await getConfig();
+  const st = u.new_chat_member;
+  const can = st?.status === "administrator" && st.can_post_messages !== false;
+  const matches = ch.id === cfg.channelId || (typeof CHANNEL === "string" && ch.username && "@" + ch.username.toLowerCase() === CHANNEL.toLowerCase());
+  if (can && (!cfg.channelId || matches || !ch.username)) {
+    const next = await patchConfig({ channelId: ch.id, channelTitle: ch.title });
+    await say(next, `📢 Я админ канала «${esc(ch.title || "")}» и могу публиковать туда посты.`).catch(() => {});
+  } else if (!can && ch.id === cfg.channelId) {
+    await say(cfg, `⚠️ У меня больше нет права публиковать в канале «${esc(ch.title || "")}».`).catch(() => {});
+  }
+}
+
 export async function handleReactionCount(r: any): Promise<void> {
   const total = (r.reactions || []).reduce((s: number, x: any) => s + (x.total_count || 0), 0);
   await hset("post_react", r.message_id, total);
@@ -661,6 +705,7 @@ export async function handleUpdate(u: any): Promise<void> {
   if (u.callback_query) return handleCallback(u.callback_query);
   if (u.channel_post) return handleChannelPost(u.channel_post);
   if (u.message_reaction_count) return handleReactionCount(u.message_reaction_count);
+  if (u.my_chat_member) return handleMyChatMember(u.my_chat_member);
 }
 
 // ---------------------------------------------------------------- расписание
@@ -670,7 +715,7 @@ export async function digest(cfg: Config): Promise<void> {
   const weekAgo = now - 7 * 86400;
   const lines: string[] = ["📊 <b>Сводка за неделю</b>", ""];
   try {
-    const subs: number = await tg("getChatMemberCount", { chat_id: CHANNEL });
+    const subs: number = await tg("getChatMemberCount", { chat_id: channelTarget(cfg) });
     const prev = await getJSON<{ n: number; t: number }>("subs_prev");
     lines.push(`Подписчиков: <b>${subs}</b>${prev ? ` (${subs - prev.n >= 0 ? "+" : ""}${subs - prev.n} с прошлой сводки)` : ""}`);
     await setJSON("subs_prev", { n: subs, t: now });
@@ -703,7 +748,7 @@ export async function eveningJob(): Promise<string> {
   const now = localNow();
   const done: string[] = [];
   const tomorrow = addDays(now, 1);
-  if (POST_DAYS.includes(tomorrow.getUTCDay())) {
+  if (AUTO_DRAFTS && POST_DAYS.includes(tomorrow.getUTCDay())) {
     const slot = dstr(tomorrow);
     // Если на этот день уже есть черновик (например, сделан через /post), второй не готовим.
     const index = await hall<{ status: string; slot: string }>("drafts");

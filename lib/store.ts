@@ -92,6 +92,9 @@ export interface Config {
   draftsThread?: number;
   ideaThreads?: number[];
   channelId?: number;
+  channelTitle?: string;
+  /** Группа, из которой бот молча собирает идеи, когда работает с владельцем в личке. */
+  ideasChat?: number;
   discussionChat?: number;
   baseUrl?: string;
   botId?: number;
