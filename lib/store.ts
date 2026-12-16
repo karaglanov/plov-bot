@@ -156,6 +156,8 @@ export interface Draft {
   noPhotoOk?: boolean;
   revisions: string[];
   publishedId?: number;
+  /** Время выхода (unix), если владелец попросил опубликовать в конкретное время. */
+  publishAt?: number;
 }
 export async function saveDraft(d: Draft): Promise<void> {
   await setJSON("draft:" + d.id, d);

@@ -51,6 +51,20 @@ function scheduleText(): string {
   return `${POST_DAYS.map((d) => DAYS_SHORT[d]).join(", ")} около ${POST_TIME} по Ташкенту`;
 }
 
+// ---------------------------------------------------------------- темы из просьб владельца
+
+const FILLER = new Set("прямо сразу сейчас срочно в во на канал канала канале каналу пожалуйста пж плиз please новый новенький какой какой-нибудь нибудь любой для тг телеграм телеграме telegram и опубликуй выложи запости сам сама выбери тему темы сегодня завтра нам мне".split(" "));
+/** Просьба без настоящей темы («прямо на канал», «сейчас пожалуйста»). */
+export function isFillerTopic(s: string): boolean {
+  return s.toLowerCase().split(/[\s,.!?:;()«»"'-]+/).filter(Boolean).every((w) => FILLER.has(w));
+}
+/** Тема из хвоста просьбы «сделай пост …»: берём только то, что после «про/о/на тему/:», остальное считаем словами-связками. */
+export function topicFromRequest(rest: string): string {
+  const m = /(?:^|[\s,])(?:про|о|об|обо|на\s+тему|по\s+теме)\s+([\s\S]+)$/i.exec(rest) || /^\s*:\s*([\s\S]+)$/.exec(rest);
+  const t = (m?.[1] || "").trim().replace(/[.!]+$/, "");
+  return t && !isFillerTopic(t) ? t : "";
+}
+
 // ---------------------------------------------------------------- права
 
 // Бот слушает только владельца.
@@ -159,19 +173,22 @@ export interface Job {
   slot?: string;
   forcedTopic?: string;
   draftId?: string;
+  /** Опубликовать сразу, как будет готов (или в publishAt), без одобрения. */
+  autoPublish?: boolean;
+  publishAt?: number;
 }
 
 async function enqueue(job: Omit<Job, "id" | "created">): Promise<Job> {
   const jobs = await hall<Job>("jobs");
   // Не плодим одинаковые задания: один черновик на дату без заданной темы, одна правка на черновик.
-  const same = Object.values(jobs).find((j) => j.type === job.type && (job.type === "revise" ? j.draftId === job.draftId : j.slot === job.slot && !j.forcedTopic && !job.forcedTopic));
+  const same = Object.values(jobs).find((j) => j.type === job.type && (job.type === "revise" ? j.draftId === job.draftId : j.slot === job.slot && !j.forcedTopic && !job.forcedTopic && !j.autoPublish && !job.autoPublish));
   if (same) return same;
   const full: Job = { ...job, id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5), created: Math.floor(Date.now() / 1000) };
   await hset("jobs", full.id, full);
   return full;
 }
 
-async function createDraft(cfg: Config, out: WriterOutput, slot: string): Promise<Draft> {
+async function createDraft(cfg: Config, out: WriterOutput, slot: string, auto?: { publishAt?: number }): Promise<Draft> {
   const d: Draft = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 5),
     created: Math.floor(Date.now() / 1000),
@@ -187,22 +204,51 @@ async function createDraft(cfg: Config, out: WriterOutput, slot: string): Promis
     revisions: [],
   };
   for (const id of d.ideaIds) await hset("idea_used", id, d.id);
+  if (auto) {
+    if (auto.publishAt && auto.publishAt > Date.now() / 1000 + 60) {
+      d.status = "approved";
+      d.publishAt = auto.publishAt;
+      d.slot = dstr(new Date(auto.publishAt * 1000 + TZ * 3600e3));
+      await sendDraftMessages(cfg, d);
+      await say(cfg, `⏰ Пост «${esc(d.topic)}» выйдет ${whenText(auto.publishAt)}. Передумали: нажмите «↩️ Вернуть на правку» или «❌ Отменить».`, {
+        reply_parameters: d.controlMsg ? { message_id: d.controlMsg, allow_sending_without_reply: true } : undefined,
+      });
+    } else {
+      await saveDraft(d);
+      try {
+        await publishDraft(cfg, d);
+      } catch (e) {
+        // Не вышло (например, бот не админ канала): оставляем черновик с кнопками, чтобы не потерять пост.
+        await sendDraftMessages(cfg, d);
+        await reportError(cfg, new Error("не смог опубликовать в канал: " + (e instanceof Error ? e.message : String(e))));
+      }
+    }
+    return d;
+  }
   await sendDraftMessages(cfg, d);
   return d;
 }
 
+function whenText(at: number): string {
+  const d = new Date(at * 1000 + TZ * 3600e3);
+  const hm = `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+  const today = dstr(localNow());
+  const day = dstr(d) === today ? "сегодня" : dstr(d) === dstr(addDays(localNow(), 1)) ? "завтра" : label(dstr(d));
+  return `${day} в ${hm} по Ташкенту`;
+}
+
 /** Пишет черновик сразу (если есть ключ Claude API) или ставит задание в очередь для Claude из проекта. */
-export async function makeDraft(opts: { slot?: string; forcedTopic?: string } = {}): Promise<Draft | null> {
+export async function makeDraft(opts: { slot?: string; forcedTopic?: string; autoPublish?: boolean; publishAt?: number } = {}): Promise<Draft | null> {
   const cfg = await getConfig();
   if (!cfg.adminChat) throw new Error("Бот ещё не настроен: напишите /start в теме для черновиков");
-  const slot = opts.slot || nextSlotAfter(localNow());
+  const slot = opts.slot || (opts.publishAt ? dstr(new Date(opts.publishAt * 1000 + TZ * 3600e3)) : opts.autoPublish ? dstr(localNow()) : nextSlotAfter(localNow()));
   if (!hasApi()) {
-    await enqueue({ type: "draft", slot, forcedTopic: opts.forcedTopic });
+    await enqueue({ type: "draft", slot, forcedTopic: opts.forcedTopic, autoPublish: opts.autoPublish || undefined, publishAt: opts.publishAt });
     return null;
   }
   const avoid = (await getJSON<string[]>("avoid:" + slot)) || [];
   const out = await writePost(await gatherInput(slot, opts.forcedTopic, avoid));
-  return createDraft(cfg, out, slot);
+  return createDraft(cfg, out, slot, opts.autoPublish ? { publishAt: opts.publishAt } : undefined);
 }
 
 async function applyRevision(cfg: Config, d: Draft, out: WriterOutput): Promise<void> {
@@ -236,7 +282,8 @@ export async function listJobs(): Promise<any[]> {
   for (const j of jobs) {
     if (j.type === "draft") {
       const avoid = (await getJSON<string[]>("avoid:" + j.slot)) || [];
-      out.push({ id: j.id, type: "draft", input: await gatherInput(j.slot!, j.forcedTopic, avoid) });
+      const forced = j.forcedTopic && !isFillerTopic(j.forcedTopic) ? j.forcedTopic : undefined;
+      out.push({ id: j.id, type: "draft", input: await gatherInput(j.slot!, forced, avoid) });
     } else {
       const d = j.draftId ? await getDraft(j.draftId) : null;
       if (!d || d.status === "published" || d.status === "cancelled") {
@@ -255,7 +302,9 @@ export async function completeJob(jobId: string, result: any): Promise<string> {
   const cfg = await getConfig();
   const out = cleanOutput(result);
   if (job.type === "draft") {
-    await createDraft(cfg, out, job.slot!);
+    // Старое задание «сделай пост прямо на канал» (до 16.12) тоже публикуем сразу.
+    const legacyAuto = !!job.forcedTopic && isFillerTopic(job.forcedTopic) && /канал|сразу|прям/i.test(job.forcedTopic);
+    await createDraft(cfg, out, job.slot!, job.autoPublish || legacyAuto ? { publishAt: job.publishAt } : undefined);
   } else {
     const d = await getDraft(job.draftId!);
     if (d && d.status !== "published" && d.status !== "cancelled") await applyRevision(cfg, d, out);
@@ -638,15 +687,24 @@ export async function handleMessage(msg: any): Promise<void> {
   // --- личка владельца: просьба написать пост
   if (msg.chat.type === "private") {
     if (!boss || !text.trim()) return;
-    const req = /^(?:(?:сделай|напиши|подготовь|создай|давай|нужен|хочу)\s+)?(?:мне\s+|новый\s+|ещё\s+|еще\s+)*(?:пост|черновик)[а-я]*(?=$|[\s,:.!-])[\s,:.!-]*(?:(?:про|о|об|на тему)\s+)?([\s\S]*)$/i.exec(text.trim());
+    const req = /^(?:(?:сделай|напиши|подготовь|создай|давай|нужен|хочу)\s+)?(?:мне\s+|новый\s+|ещё\s+|еще\s+)*(?:пост|черновик)[а-я]*(?=$|[\s,:.!?-])([\s\S]*)$/i.exec(text.trim());
     if (!req) {
       await say(cfg, "Чтобы получить пост, напишите «сделай пост» или «сделай пост про …». Чтобы поправить черновик, ответьте на него.");
       return;
     }
-    const topicReq = req[1].trim();
+    const when = parseWhen(req[1]);
+    const toChannel = /(?:^|\s)(?:прямо|сразу|опубликуй|выложи|запости)(?=$|[\s,.!])|(?:в|на)\s+канал/i.test(req[1]);
+    const auto = toChannel || !!when.at;
+    const topicReq = topicFromRequest(" " + when.rest);
     try {
-      await say(cfg, (topicReq ? `✍️ Будет пост на тему «${esc(topicReq)}». ` : "✍️ Будет новый пост. ") + eta());
-      await makeDraft({ forcedTopic: topicReq || undefined });
+      const what = topicReq ? `✍️ Будет пост на тему «${esc(topicReq)}». ` : "✍️ Будет новый пост, тему выберу сам: из идей команды и контент-плана. ";
+      const how = when.at
+        ? `Опубликую в канал ${whenText(when.at)} без одобрения (если к этому времени пост будет готов, иначе сразу как напишу). `
+        : toChannel
+          ? "Опубликую в канал сразу, как напишу, без одобрения. "
+          : "Пришлю черновик с кнопками. ";
+      await say(cfg, what + how + eta());
+      await makeDraft({ forcedTopic: topicReq || undefined, autoPublish: auto || undefined, publishAt: when.at });
     } catch (e) {
       await reportError(cfg, e);
     }
@@ -787,6 +845,7 @@ export async function morningJob(): Promise<string> {
     if (meta.status === "approved") {
       const d = await getDraft(id);
       if (!d || d.status !== "approved") continue;
+      if (d.publishAt) continue; // у поста своё время, его публикует tickJob
       if (!(await once("lock:" + id, 240))) continue;
       try {
         await publishDraft(cfg, d);
@@ -807,4 +866,76 @@ export async function morningJob(): Promise<string> {
     }
   }
   return done.join(", ") || "нечего делать";
+}
+
+/** Каждые несколько минут (GitHub Actions): публикует посты, у которых наступило заданное время. */
+export async function tickJob(): Promise<string> {
+  const cfg = await getConfig();
+  if (!cfg.adminChat) return "бот не настроен";
+  const now = Date.now() / 1000;
+  const done: string[] = [];
+  const index = await hall<{ status: string; slot: string; created: number }>("drafts");
+  for (const [id, meta] of Object.entries(index)) {
+    if (meta.status !== "approved") continue;
+    const d = await getDraft(id);
+    if (!d || d.status !== "approved" || !d.publishAt || d.publishAt > now) continue;
+    if (!(await once("lock:" + id, 240))) continue;
+    try {
+      await publishDraft(cfg, d);
+      done.push("опубликован " + id);
+    } catch (e) {
+      await reportError(cfg, e);
+    } finally {
+      await del("lock:" + id);
+    }
+  }
+  return done.join(", ") || "нечего делать";
+}
+
+/** Время из просьбы: «в 15:00», «завтра в 10», «в пятницу в 18:30», «20.12 в 9», «через 2 часа». Время Ташкента. */
+export function parseWhen(text: string, nowMs = Date.now()): { at?: number; rest: string } {
+  const local = new Date(nowMs + TZ * 3600e3);
+  let rest = " " + text + " ";
+  let day: Date | null = null;
+  let hh: number | null = null, mm = 0;
+  const cut = (what: RegExp | string) => { rest = rest.replace(what, " "); };
+
+  let m = /\s(?:через)\s+(\d{1,3})\s*(минут[уы]?|мин|час(?:а|ов)?|ч)(?=[\s,.!])/i.exec(rest);
+  if (m) {
+    const n = Number(m[1]);
+    cut(m[0]);
+    return { at: Math.floor(nowMs / 1000 + (/^м/i.test(m[2]) ? n * 60 : n * 3600)), rest: rest.replace(/\s+/g, " ").trim() };
+  }
+  const W = ["воскресенье", "понедельник", "вторник", "сред", "четверг", "пятниц", "суббот"];
+  m = /\s(сегодня|завтра|послезавтра)(?=[\s,.!])/i.exec(rest);
+  if (m) {
+    day = addDays(local, { сегодня: 0, завтра: 1, послезавтра: 2 }[m[1].toLowerCase() as "сегодня"]);
+    cut(m[0]);
+  } else if ((m = /\s(?:в|во|на)\s+(понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресенье)(?=[\s,.!])/i.exec(rest))) {
+    const w = W.findIndex((x) => m![1].toLowerCase().startsWith(x));
+    const diff = (w - local.getUTCDay() + 7) % 7;
+    day = addDays(local, diff);
+    cut(m[0]);
+  } else if ((m = /\s(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?(?=[\s,!]|\.\s)/.exec(rest))) {
+    const y = m[3] ? Number(m[3].length === 2 ? "20" + m[3] : m[3]) : local.getUTCFullYear();
+    day = new Date(Date.UTC(y, Number(m[2]) - 1, Number(m[1])));
+    if (!m[3] && dstr(day) < dstr(local)) day = new Date(Date.UTC(y + 1, Number(m[2]) - 1, Number(m[1])));
+    cut(m[0]);
+  }
+  m = /\s(?:в|к|на)\s+(\d{1,2})(?:[:.](\d{2}))?\s*(?:ч(?:ас(?:а|ов)?)?\.?)?\s*(утра|дня|вечера|ночи)?(?=[\s,.!])/i.exec(rest);
+  if (m && Number(m[1]) <= 23 && (!m[2] || Number(m[2]) <= 59)) {
+    hh = Number(m[1]);
+    mm = m[2] ? Number(m[2]) : 0;
+    if ((m[3] === "вечера" || m[3] === "дня") && hh < 12) hh += 12;
+    cut(m[0]);
+  }
+  if (!day && hh === null) return { rest: text };
+  if (hh === null) {
+    const [h, mi] = POST_TIME.split(":").map(Number);
+    hh = h; mm = mi || 0;
+  }
+  const base = day || local;
+  let at = Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), hh, mm) - TZ * 3600e3;
+  if (!day && at < nowMs) at += 86400e3; // «в 9», а 9 уже прошло: завтра
+  return { at: Math.floor(at / 1000), rest: rest.replace(/\s+/g, " ").trim() };
 }

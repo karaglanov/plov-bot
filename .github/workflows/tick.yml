@@ -1,0 +1,11 @@
+name: Publish scheduled posts
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - run: curl -sS -m 120 --fail-with-body https://plov-bot.vercel.app/api/tick

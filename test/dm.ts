@@ -48,6 +48,48 @@ const lastOf = (m: string) => [...sent].reverse().find((s) => s.method === m)!;
   const d = (await getDraft(draftId))!;
   assert.match(d.topic + d.html, /отзывы/);
 
+  // 2б. просьба без темы: тему не выдумываем из слов-связок
+  const { topicFromRequest } = await import("../lib/flow");
+  assert.equal(topicFromRequest(" прямо на канал"), "");
+  assert.equal(topicFromRequest(""), "");
+  assert.equal(topicFromRequest(" сейчас пожалуйста"), "");
+  assert.equal(topicFromRequest(" про отзывы в кафе"), "отзывы в кафе");
+  assert.equal(topicFromRequest(" в канал на тему эффект якоря"), "эффект якоря");
+  assert.equal(topicFromRequest(": якорение цен"), "якорение цен");
+  let k = sent.length;
+  await handleUpdate(dm(AMET, { text: "Сделай пост прямо на канал" }));
+  let fresh = sent.slice(k);
+  assert.ok(fresh.some((x) => x.method === "sendMessage" && /тему выберу сам/.test(x.p.text) && /сразу/.test(x.p.text)));
+  // «на канал» публикует без одобрения
+  assert.ok(fresh.some((x) => x.method === "sendMessage" && x.p.chat_id === "@marketing_plov"));
+  assert.ok(fresh.some((x) => x.method === "sendMessage" && /Опубликовано/.test(x.p.text)));
+
+  // время: разбор фраз (сейчас 16.12.2026 12:00 по Ташкенту = 07:00 UTC, среда)
+  const { parseWhen, tickJob } = await import("../lib/flow");
+  const NOW = Date.UTC(2026, 11, 16, 7, 0);
+  const tk = (h: number, mi = 0, day = 16) => Math.floor((Date.UTC(2026, 11, day, h, mi) - 5 * 3600e3) / 1000);
+  assert.equal(parseWhen(" в 15:00 про отзывы", NOW).at, tk(15));
+  assert.equal(parseWhen(" в 15:00 про отзывы", NOW).rest, "про отзывы");
+  assert.equal(parseWhen(" завтра в 10", NOW).at, tk(10, 0, 17));
+  assert.equal(parseWhen(" в 9", NOW).at, tk(9, 0, 17)); // 9 уже прошло: завтра
+  assert.equal(parseWhen(" в пятницу в 18:30", NOW).at, tk(18, 30, 18));
+  assert.equal(parseWhen(" 20.12 в 9 вечера", NOW).at, tk(21, 0, 20));
+  assert.equal(parseWhen(" через 2 часа", NOW).at, Math.floor(NOW / 1000) + 7200);
+  assert.equal(parseWhen(" в субботу", NOW).at, tk(10, 0, 19));
+  assert.equal(parseWhen(" прямо на канал", NOW).at, undefined);
+
+  // пост на время: одобрен и ждёт, tick публикует, когда время пришло
+  k = sent.length;
+  await handleUpdate(dm(AMET, { text: "сделай пост через 1 час про якорение цен" }));
+  fresh = sent.slice(k);
+  assert.ok(fresh.some((x) => /выйдет/.test(x.p.text || "")));
+  assert.ok(!fresh.some((x) => x.p.chat_id === "@marketing_plov"));
+  assert.equal(await tickJob(), "нечего делать");
+  const realNow = Date.now;
+  Date.now = () => realNow() + 2 * 3600e3;
+  assert.match(await tickJob(), /опубликован/);
+  Date.now = realNow;
+
   // 3. обычная болтовня в личке: подсказка, без черновика
   await handleUpdate(dm(AMET, { text: "как дела" }));
   assert.match(lastOf("sendMessage").p.text, /сделай пост/);
@@ -66,7 +108,7 @@ const lastOf = (m: string) => [...sent].reverse().find((s) => s.method === m)!;
   await press(AMET, "now"); // без картинки сначала предупреждает
   await press(AMET, "now");
   const pub = sent.filter((s) => s.method === "sendMessage" && s.p.chat_id === "@marketing_plov");
-  assert.equal(pub.length, 1);
+  assert.equal(pub.length, 3); // «на канал», «через 1 час» и эта кнопка
   assert.equal((await getDraft(draftId))!.status, "published");
 
   // 6. бота сделали админом канала: публикует уже по id канала
